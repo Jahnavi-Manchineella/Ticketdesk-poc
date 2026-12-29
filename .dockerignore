@@ -1,0 +1,52 @@
+# Git
+.git
+.gitignore
+
+# Python
+__pycache__
+*.pyc
+*.pyo
+.pytest_cache
+.mypy_cache
+.venv
+venv
+*.egg-info
+dist
+build
+htmlcov
+coverage.xml
+.coverage
+
+# Env files (secrets must never enter the image)
+.env
+**/.env
+
+# Terraform
+terraform/
+**/.terraform
+*.tfstate
+*.tfvars
+
+# Tests
+tests/
+
+# Frontend source (not needed in API image)
+frontend/
+
+# Lambda
+lambda/
+
+# Docs
+docs/
+*.md
+
+# GitHub Actions
+.github/
+
+# IDE
+.vscode/
+.idea/
+
+# OS
+.DS_Store
+Thumbs.db

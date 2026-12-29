@@ -1,0 +1,207 @@
+###############################################################################
+# TicketDesk – CI/CD Pipeline
+#
+# Triggers : push to main
+# Steps    : lint → unit tests → secret scan → build → push ECR →
+#            update ECS service → smoke test
+#
+# Credentials: OIDC (no stored AWS keys). The pipeline role ARN is stored
+# as a GitHub Actions secret: AWS_PIPELINE_ROLE_ARN
+###############################################################################
+
+name: Deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  AWS_REGION:    ap-south-1
+  ECR_REPO:      ticketdesk-api
+  ECS_CLUSTER:   ticketdesk-dev-cluster
+  ECS_SERVICE:   ticketdesk-dev-service
+  CONTAINER:     api
+
+jobs:
+  # ─────────────────────────────────────────────────────────────────────────
+  # Job 1 – Lint and unit tests
+  # ─────────────────────────────────────────────────────────────────────────
+  test:
+    name: Lint & Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint (ruff)
+        run: |
+          pip install ruff
+          ruff check app/
+
+      - name: Unit tests with coverage
+        run: |
+          pytest tests/unit/ \
+            --cov=app \
+            --cov-report=xml \
+            --cov-report=term-missing \
+            -v
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///./test.db
+          APP_ENV: test
+          S3_BUCKET_NAME: test-bucket
+          AWS_REGION: ap-south-1
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: coverage-report
+          path: backend/coverage.xml
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Job 2 – Secret scan (blocks if secrets found in diff)
+  # ─────────────────────────────────────────────────────────────────────────
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Scan with Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Job 3 – Build & push to ECR (main branch only)
+  # ─────────────────────────────────────────────────────────────────────────
+  build:
+    name: Build & Push
+    runs-on: ubuntu-latest
+    needs: [test, secret-scan]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+
+    permissions:
+      id-token: write   # Required for OIDC
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC – no stored keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PIPELINE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Login to ECR
+        id: ecr-login
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Set image metadata
+        id: meta
+        run: |
+          SHA_TAG="sha-$(git rev-parse --short HEAD)"
+          echo "sha_tag=${SHA_TAG}" >> "$GITHUB_OUTPUT"
+          ECR_REGISTRY="${{ steps.ecr-login.outputs.registry }}"
+          echo "image=${ECR_REGISTRY}/${{ env.ECR_REPO }}:${SHA_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push Docker image
+        id: build
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          docker build \
+            --tag "${IMAGE}" \
+            --tag "${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:latest" \
+            --file Dockerfile \
+            --cache-from "${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:latest" \
+            .
+          docker push "${IMAGE}"
+          docker push "${{ steps.ecr-login.outputs.registry }}/${{ env.ECR_REPO }}:latest"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Job 4 – Update ECS service
+  # ─────────────────────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy to ECS
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    permissions:
+      id-token: write
+      contents: read
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PIPELINE_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Download current task definition
+        run: |
+          aws ecs describe-task-definition \
+            --task-definition ${{ env.ECS_CLUSTER }} \
+            --query taskDefinition \
+            > task-definition.json
+
+      - name: Update container image in task definition
+        id: task-def
+        uses: aws-actions/amazon-ecs-render-task-definition@v1
+        with:
+          task-definition: task-definition.json
+          container-name: ${{ env.CONTAINER }}
+          image: ${{ needs.build.outputs.image }}
+
+      - name: Deploy updated task definition
+        uses: aws-actions/amazon-ecs-deploy-task-definition@v1
+        with:
+          task-definition: ${{ steps.task-def.outputs.task-definition }}
+          service: ${{ env.ECS_SERVICE }}
+          cluster: ${{ env.ECS_CLUSTER }}
+          wait-for-service-stability: true
+
+  # ─────────────────────────────────────────────────────────────────────────
+  # Job 5 – Smoke test (confirms the deployed service is healthy)
+  # ─────────────────────────────────────────────────────────────────────────
+  smoke:
+    name: Smoke Test
+    runs-on: ubuntu-latest
+    needs: deploy
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test dependencies
+        run: pip install pytest httpx
+
+      - name: Run smoke tests
+        run: pytest tests/smoke/ -v
+        env:
+          SMOKE_BASE_URL: ${{ secrets.SMOKE_BASE_URL }}

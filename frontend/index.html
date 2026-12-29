@@ -1,0 +1,266 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TicketDesk</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header>
+    <div class="header-inner">
+      <span class="logo">🎫 TicketDesk</span>
+      <span id="env-badge" class="badge"></span>
+    </div>
+  </header>
+
+  <main>
+    <!-- Create Ticket -->
+    <section class="card" id="create-section">
+      <h2>New Ticket</h2>
+      <form id="create-form">
+        <label>Title
+          <input type="text" id="title" required minlength="3" maxlength="255" />
+        </label>
+        <label>Description
+          <textarea id="description" required rows="3"></textarea>
+        </label>
+        <label>Priority
+          <select id="priority">
+            <option value="low">Low</option>
+            <option value="medium" selected>Medium</option>
+            <option value="high">High</option>
+            <option value="critical">Critical</option>
+          </select>
+        </label>
+        <label>Your Name
+          <input type="text" id="created-by" required />
+        </label>
+        <button type="submit" class="btn-primary">Create Ticket</button>
+      </form>
+    </section>
+
+    <!-- Ticket List -->
+    <section class="card" id="list-section">
+      <div class="list-header">
+        <h2>Tickets</h2>
+        <button id="refresh-btn" class="btn-secondary">↻ Refresh</button>
+      </div>
+      <div id="ticket-list">Loading…</div>
+    </section>
+
+    <!-- Ticket Detail -->
+    <section class="card hidden" id="detail-section">
+      <button id="back-btn" class="btn-secondary">← Back</button>
+      <div id="ticket-detail"></div>
+
+      <h3>Comments</h3>
+      <div id="comment-list"></div>
+      <form id="comment-form">
+        <input type="text" id="comment-author" placeholder="Your name" required />
+        <textarea id="comment-body" placeholder="Add a comment…" required rows="2"></textarea>
+        <button type="submit" class="btn-primary">Post</button>
+      </form>
+
+      <h3>Attachments</h3>
+      <div id="attachment-list"></div>
+      <form id="upload-form">
+        <input type="text" id="uploader-name" placeholder="Your name" required />
+        <input type="file" id="file-input" required />
+        <button type="submit" class="btn-primary">Upload via S3</button>
+      </form>
+    </section>
+  </main>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    // ── Config ──────────────────────────────────────────────────────────────
+    // API_BASE is replaced at deploy time by CloudFront /api/* routing.
+    // For local dev set to your backend URL.
+    const API_BASE = window.TICKETDESK_API_BASE || "/api/v1";
+
+    // ── Utilities ────────────────────────────────────────────────────────────
+    function $(id) { return document.getElementById(id); }
+
+    function show(id) { $(id).classList.remove("hidden"); }
+    function hide(id) { $(id).classList.add("hidden"); }
+
+    function toast(msg, isError = false) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.className = "toast" + (isError ? " error" : "");
+      setTimeout(() => { el.className = "toast hidden"; }, 3000);
+    }
+
+    async function api(path, options = {}) {
+      const res = await fetch(API_BASE + path, {
+        headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+        ...options,
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || res.statusText);
+      }
+      if (res.status === 204) return null;
+      return res.json();
+    }
+
+    // ── State ────────────────────────────────────────────────────────────────
+    let currentTicketId = null;
+
+    // ── Ticket list ──────────────────────────────────────────────────────────
+    async function loadTickets() {
+      try {
+        const tickets = await api("/tickets");
+        const container = $("ticket-list");
+        if (!tickets.length) {
+          container.innerHTML = "<p class='empty'>No tickets yet.</p>";
+          return;
+        }
+        container.innerHTML = tickets.map(t => `
+          <div class="ticket-row" data-id="${t.id}">
+            <span class="badge badge-${t.priority}">${t.priority}</span>
+            <span class="badge badge-status badge-${t.status}">${t.status}</span>
+            <strong>${escHtml(t.title)}</strong>
+            <span class="by">by ${escHtml(t.created_by)}</span>
+          </div>
+        `).join("");
+        container.querySelectorAll(".ticket-row").forEach(row => {
+          row.addEventListener("click", () => openTicket(row.dataset.id));
+        });
+      } catch (e) { toast("Failed to load tickets: " + e.message, true); }
+    }
+
+    // ── Create ticket ────────────────────────────────────────────────────────
+    $("create-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      try {
+        await api("/tickets", {
+          method: "POST",
+          body: JSON.stringify({
+            title: $("title").value,
+            description: $("description").value,
+            priority: $("priority").value,
+            created_by: $("created-by").value,
+          }),
+        });
+        e.target.reset();
+        toast("Ticket created!");
+        loadTickets();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    $("refresh-btn").addEventListener("click", loadTickets);
+
+    // ── Ticket detail ────────────────────────────────────────────────────────
+    async function openTicket(id) {
+      currentTicketId = id;
+      hide("list-section");
+      hide("create-section");
+      show("detail-section");
+      try {
+        const t = await api(`/tickets/${id}`);
+        $("ticket-detail").innerHTML = `
+          <h2>${escHtml(t.title)}</h2>
+          <p>${escHtml(t.description)}</p>
+          <p>
+            <span class="badge badge-${t.priority}">${t.priority}</span>
+            <span class="badge badge-${t.status}">${t.status}</span>
+            by <strong>${escHtml(t.created_by)}</strong>
+          </p>
+          <label>Change status
+            <select id="status-select">
+              ${["open","in_progress","resolved","closed"].map(s =>
+                `<option value="${s}"${s===t.status?" selected":""}>${s}</option>`).join("")}
+            </select>
+            <button onclick="updateStatus('${t.id}')" class="btn-secondary">Save</button>
+          </label>
+        `;
+        // comments
+        $("comment-list").innerHTML = (t.comments || []).map(c => `
+          <div class="comment"><strong>${escHtml(c.author)}:</strong> ${escHtml(c.body)}</div>
+        `).join("") || "<p class='empty'>No comments yet.</p>";
+
+        // attachments
+        $("attachment-list").innerHTML = (t.attachments || []).map(a => `
+          <div class="attachment">📎 ${escHtml(a.filename)} (${escHtml(a.uploaded_by)})</div>
+        `).join("") || "<p class='empty'>No attachments yet.</p>";
+      } catch (e) { toast(e.message, true); }
+    }
+
+    async function updateStatus(id) {
+      const status = $("status-select").value;
+      try {
+        await api(`/tickets/${id}`, { method: "PATCH", body: JSON.stringify({ status }) });
+        toast("Status updated");
+        openTicket(id);
+      } catch (e) { toast(e.message, true); }
+    }
+
+    $("back-btn").addEventListener("click", () => {
+      currentTicketId = null;
+      hide("detail-section");
+      show("list-section");
+      show("create-section");
+      loadTickets();
+    });
+
+    // ── Comments ─────────────────────────────────────────────────────────────
+    $("comment-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      try {
+        await api(`/tickets/${currentTicketId}/comments`, {
+          method: "POST",
+          body: JSON.stringify({
+            author: $("comment-author").value,
+            body: $("comment-body").value,
+          }),
+        });
+        e.target.reset();
+        openTicket(currentTicketId);
+      } catch (err) { toast(err.message, true); }
+    });
+
+    // ── Presigned upload ─────────────────────────────────────────────────────
+    $("upload-form").addEventListener("submit", async e => {
+      e.preventDefault();
+      const file = $("file-input").files[0];
+      const uploader = $("uploader-name").value;
+      if (!file) return;
+      try {
+        // 1. Get presigned URL from API
+        const presign = await api(
+          `/tickets/${currentTicketId}/attachments/presign?filename=${encodeURIComponent(file.name)}&content_type=${encodeURIComponent(file.type || "application/octet-stream")}`
+        );
+        // 2. PUT file bytes directly to S3 (bypasses the API)
+        const putRes = await fetch(presign.upload_url, {
+          method: "PUT",
+          headers: { "Content-Type": file.type || "application/octet-stream" },
+          body: file,
+        });
+        if (!putRes.ok) throw new Error("S3 upload failed: " + putRes.statusText);
+        // 3. Confirm with API
+        await api(
+          `/tickets/${currentTicketId}/attachments/confirm?s3_key=${encodeURIComponent(presign.s3_key)}&filename=${encodeURIComponent(file.name)}&uploaded_by=${encodeURIComponent(uploader)}&content_type=${encodeURIComponent(file.type)}&size_bytes=${file.size}`
+        , { method: "POST" });
+        toast("File uploaded!");
+        e.target.reset();
+        openTicket(currentTicketId);
+      } catch (err) { toast(err.message, true); }
+    });
+
+    // ── XSS helper ───────────────────────────────────────────────────────────
+    function escHtml(s) {
+      return String(s)
+        .replace(/&/g,"&amp;")
+        .replace(/</g,"&lt;")
+        .replace(/>/g,"&gt;")
+        .replace(/"/g,"&quot;");
+    }
+
+    // ── Init ─────────────────────────────────────────────────────────────────
+    loadTickets();
+  </script>
+</body>
+</html>

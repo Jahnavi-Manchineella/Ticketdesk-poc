@@ -1,0 +1,72 @@
+###############################################################################
+# PR Check – runs on every pull request to main
+# Faster than the full deploy pipeline: lint + unit tests only.
+###############################################################################
+
+name: PR Check
+
+on:
+  pull_request:
+    branches: [main]
+
+jobs:
+  lint-and-test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dev dependencies
+        run: pip install -r requirements-dev.txt ruff
+
+      - name: Lint
+        run: ruff check app/
+
+      - name: Unit tests
+        run: pytest tests/unit/ -v
+        env:
+          DATABASE_URL: sqlite+aiosqlite:///./test.db
+          APP_ENV: test
+          S3_BUCKET_NAME: test-bucket
+          AWS_REGION: ap-south-1
+
+  secret-scan:
+    name: Secret Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  terraform-validate:
+    name: Terraform Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.7.5"
+      - name: Validate network module
+        run: terraform init -backend=false && terraform validate
+        working-directory: terraform/network
+      - name: Validate ecs module
+        run: terraform init -backend=false && terraform validate
+        working-directory: terraform/ecs
+      - name: Validate database module
+        run: terraform init -backend=false && terraform validate
+        working-directory: terraform/database
+      - name: Validate monitoring module
+        run: terraform init -backend=false && terraform validate
+        working-directory: terraform/monitoring
